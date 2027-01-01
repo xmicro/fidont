@@ -12,9 +12,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          ref: b2e074d9e0c96a8915abe8261fd850cc2a21be04
+          ref: 0df5de6c0f173fa0a11152e7f5f08409ede1bea2
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "b2e074d9e0c96a8915abe8261fd850cc2a21be04"
+      - run: test "$(git rev-parse HEAD)" = "0df5de6c0f173fa0a11152e7f5f08409ede1bea2"
       - uses: actions/setup-java@v6.0.1
         with:
           distribution: temurin
@@ -26,7 +26,7 @@ jobs:
           report=$(find android/build/test-results -name '*AttestationTest.xml' | head -1)
           test -n "$report"
           head -2 "$report"
-          grep -F 'tests="9" skipped="0" failures="0" errors="0"' "$report"
+          grep -F 'tests="10" skipped="0" failures="0" errors="0"' "$report"
       - name: Verify signature, app ID and Iceraven certificate
         run: |
           apk=android/build/outputs/apk/debug/android-debug.apk
