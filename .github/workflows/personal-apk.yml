@@ -1,0 +1,46 @@
+name: Personal Iceraven + Android Key APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [build/personal-iceraven-android-key]
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: b2e074d9e0c96a8915abe8261fd850cc2a21be04
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "b2e074d9e0c96a8915abe8261fd850cc2a21be04"
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: astral-sh/setup-uv@v10.2.0
+      - run: ./gradlew :android:assembleDebug :android:testDebugUnitTest :core:conformance --stacktrace
+      - name: Check attestation test results
+        run: |
+          report=$(find android/build/test-results -name '*AttestationTest.xml' | head -1)
+          test -n "$report"
+          head -2 "$report"
+          grep -F 'tests="9" skipped="0" failures="0" errors="0"' "$report"
+      - name: Verify signature, app ID and Iceraven certificate
+        run: |
+          apk=android/build/outputs/apk/debug/android-debug.apk
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs "$apk"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='us.z1x.fidont'" "$RUNNER_TEMP/badging"
+          unzip -p "$apk" assets/browsers.json | jq -e '
+            any(.apps[]; .info.package_name == "io.github.forkmaintainers.iceraven"
+              and .info.signatures == [{"build":"release","cert_fingerprint_sha256":"9C:0D:22:37:9F:48:7B:70:A4:F9:F8:BE:C0:17:3C:F9:1A:16:44:F0:8F:93:38:5B:5B:78:2C:E3:76:60:BA:81"}])'
+          cp "$apk" fidont-personal.apk
+          sha256sum fidont-personal.apk
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: fidont-personal
+          path: fidont-personal.apk
+          if-no-files-found: error
