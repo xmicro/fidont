@@ -1,0 +1,62 @@
+name: Verify Android Key PR
+on:
+  push:
+    branches: [build/pr-android-key]
+permissions:
+  contents: read
+env:
+  BASE: 2c49556e7ab643e42848f729bcd3cdbb35c24cf9
+  PATCH_SHA: ea1304836952170f4630a3eee9bcc47b9e931373b2395edd5d45994c8e85e1dd
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.BASE }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: astral-sh/setup-uv@v10.2.0
+      - name: Apply reviewed patch and test
+        working-directory: source
+        run: |
+          patch="$GITHUB_WORKSPACE/.github/workflows/android-key.patch"
+          echo "$PATCH_SHA  $patch" | sha256sum -c -
+          git apply --index "$patch"
+          git diff --cached --check
+          git diff --cached --stat
+          ./gradlew :android:assembleDebug :android:testDebugUnitTest :core:conformance
+          report=$(find android/build/test-results -name '*AttestationTest.xml' | head -1)
+          head -2 "$report"
+          grep -F 'tests="9" skipped="0" failures="0" errors="0"' "$report"
+  commit:
+    needs: test
+    if: github.repository == 'xmicro/fidont' && github.ref == 'refs/heads/build/pr-android-key'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Commit only the verified source diff to the clean branch
+        run: |
+          git show HEAD:.github/workflows/android-key.patch > "$RUNNER_TEMP/android-key.patch"
+          echo "$PATCH_SHA  $RUNNER_TEMP/android-key.patch" | sha256sum -c -
+          git fetch --depth=1 origin refs/heads/pr/android-key-attestation
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE"
+          git checkout --detach "$BASE"
+          git apply --index "$RUNNER_TEMP/android-key.patch"
+          git diff --cached --check
+          git diff --cached --quiet -- .github android/src/main/assets/browsers.json
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'feat(android): support opt-in Android Key attestation during passkey registration'
+          git push origin HEAD:refs/heads/pr/android-key-attestation

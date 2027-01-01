@@ -1,0 +1,619 @@
+diff --git a/README.md b/README.md
+index 3a049cd607e7d611bb3b08ad494adec3265cbe1c..708f663ec7bd534afc0cdd77803d7ab631e8db81 100644
+--- a/README.md
++++ b/README.md
+@@ -28,6 +28,19 @@ There is no sync, so if you lose the phone or remove the screen lock they are GO
+ Needs Android 12 or newer. The on-device passkey provider needs Android 14 or newer.
+ Grab the APK from [releases](https://github.com/Z1xus/fidont/releases) and install it.
+ 
++## Android key attestation
++
++On Android 14 or newer, a site or app can request proof that your new passkey was generated in secure hardware. With **Allow backup** off, fidont offers **Share** for direct attestation through Credential Manager when the first supported format is `android-key` or the format list is empty. This uses StrongBox or the trusted execution environment. It does not change existing passkeys or external USB, NFC and hybrid registrations.
++
++Sharing sends a certificate chain that can disclose the app and signing certificate, patch level and verified boot state. **Skip sharing** continues with packed self-attestation. Back cancels registration. If you choose Share and hardware attestation fails, retry without sharing or use another authenticator. Some browsers remove attestation before returning the response to the site.
++
++### Testing on a device
++
++1. Use a disposable account on a WebAuthn test site. Request `attestation: "direct"` with ES256, choose fidont, tap Share and authenticate.
++2. Inspect the decoded registration response. Expect `fmt: "android-key"`, `alg: -7`, a signature and a leaf-first `x5c` chain. Use a separate verifier to check the [WebAuthn registration](https://www.w3.org/TR/webauthn-3/#sctn-android-key-attestation) and [Android trust roots and revocation status](https://developer.android.com/privacy-and-security/security-key-attestation). A registration success message alone cannot establish trust.
++3. Repeat with a fresh account and Skip sharing. Expect no certificate chain. With `attestation: "none"` or Allow backup enabled, there should be no sharing prompt.
++4. To run the offline tests, use `./gradlew :android:testDebugUnitTest :core:conformance` with uv installed. These tests cover the request policy, signature and response encoding. They use placeholders for certificates.
++
+ ## Dongle
+ 
+ The dongle is an ESP32-S3 board that shows up as a USB security key and passes every request to the phone over Bluetooth.  
+diff --git a/android/build.gradle.kts b/android/build.gradle.kts
+index 0c801b42e45aa8789ca391bfa4777a25749799f0..75517a2a455945e4d6be309561fa17277041e888 100644
+--- a/android/build.gradle.kts
++++ b/android/build.gradle.kts
+@@ -34,6 +34,8 @@ android {
+ }
+ 
+ dependencies {
++    testImplementation("junit:junit:4.13.2")
++    testImplementation(libs.sqldelight.sqlite)
+     implementation(project(":core"))
+     implementation(platform(libs.compose.bom))
+     implementation(libs.compose.material3)
+diff --git a/android/src/main/kotlin/us/z1x/fidont/keystore/AndroidKeyStore.kt b/android/src/main/kotlin/us/z1x/fidont/keystore/AndroidKeyStore.kt
+index a0e19112cf39342846d20b73eede5bb9e6e62165..7a079818d2031a29bd3d992204151e1a09972a93 100644
+--- a/android/src/main/kotlin/us/z1x/fidont/keystore/AndroidKeyStore.kt
++++ b/android/src/main/kotlin/us/z1x/fidont/keystore/AndroidKeyStore.kt
+@@ -4,13 +4,16 @@ import android.app.KeyguardManager
+ import android.content.Context
+ import android.content.pm.PackageManager
+ import android.security.keystore.KeyGenParameterSpec
++import android.security.keystore.KeyInfo
+ import android.security.keystore.KeyProperties
+ import android.security.keystore.KeyProtection
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.withContext
+ import us.z1x.fidont.BackupEntry
++import us.z1x.fidont.BuildConfig
+ import us.z1x.fidont.R
+ import us.z1x.fidont.cbor.Cbor
++import us.z1x.fidont.ctap2.AttestedKey
+ import us.z1x.fidont.ctap2.KeyStore
+ import us.z1x.fidont.ecdhGenerate
+ import us.z1x.fidont.encodeAutomaticBackup
+@@ -21,6 +24,7 @@ import us.z1x.fidont.store.Credential
+ import us.z1x.fidont.ui.PromptActivity
+ import us.z1x.fidont.wrapBackupKey
+ import java.io.File
++import java.security.GeneralSecurityException
+ import java.security.InvalidKeyException
+ import java.security.KeyFactory
+ import java.security.KeyPair
+@@ -28,6 +32,8 @@ import java.security.KeyPairGenerator
+ import java.security.PrivateKey
+ import java.security.PublicKey
+ import java.security.Signature
++import java.security.cert.CertificateException
++import java.security.cert.X509Certificate
+ import java.security.spec.ECGenParameterSpec
+ import java.security.spec.PKCS8EncodedKeySpec
+ import java.security.spec.X509EncodedKeySpec
+@@ -49,6 +55,8 @@ private const val SECRET_SIZE = 32
+ private const val IV_SIZE = 12
+ private const val TAG_BITS = 128
+ 
++internal class AttestationUnavailable : GeneralSecurityException()
++
+ class AndroidKeyStore(
+     private val context: Context,
+ ) : KeyStore {
+@@ -78,28 +86,64 @@ class AndroidKeyStore(
+                     generateKeyPair().also { restore(id, it.private.encoded, it.public.encoded, random(SECRET_SIZE)) }
+                 }
+             } else {
+-                val alias = id.toHexString()
+-                KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, PROVIDER).run {
+-                    init(KeyGenParameterSpec.Builder(alias + SECRET, KeyProperties.PURPOSE_SIGN).setIsStrongBoxBacked(strongBox).build())
+-                    generateKey()
+-                }
+-                KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER).run {
+-                    initialize(
+-                        KeyGenParameterSpec
+-                            .Builder(alias, KeyProperties.PURPOSE_SIGN)
+-                            .setAlgorithmParameterSpec(ECGenParameterSpec(CURVE))
+-                            .setDigests(KeyProperties.DIGEST_SHA256)
+-                            .setUserAuthenticationRequired(true)
+-                            .setUserAuthenticationParameters(0, AUTHENTICATORS)
+-                            .setIsStrongBoxBacked(strongBox)
+-                            .build(),
+-                    )
+-                    generateKeyPair()
+-                }
++                hardwarePair(id, null)
+             }
+         return point(pair.public)
+     }
+ 
++    private fun hardwarePair(id: ByteArray, challenge: ByteArray?): KeyPair {
++        val alias = id.toHexString()
++        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, PROVIDER).run {
++            init(KeyGenParameterSpec.Builder(alias + SECRET, KeyProperties.PURPOSE_SIGN).setIsStrongBoxBacked(strongBox).build())
++            generateKey()
++        }
++        return KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER).run {
++            initialize(
++                KeyGenParameterSpec
++                    .Builder(alias, KeyProperties.PURPOSE_SIGN)
++                    .apply { if (challenge != null) setAttestationChallenge(challenge) }
++                    .setAlgorithmParameterSpec(ECGenParameterSpec(CURVE))
++                    .setDigests(KeyProperties.DIGEST_SHA256)
++                    .setUserAuthenticationRequired(true)
++                    .setUserAuthenticationParameters(0, AUTHENTICATORS)
++                    .setIsStrongBoxBacked(strongBox)
++                    .build(),
++            )
++            generateKeyPair()
++        }
++    }
++
++    override fun generateAttested(id: ByteArray, clientDataHash: ByteArray): AttestedKey? {
++        if (!secure || backup) throw AttestationUnavailable()
++        require(clientDataHash.size == 32)
++        try {
++            val pair = hardwarePair(id, clientDataHash)
++            val factory = KeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER)
++            val info = factory.getKeySpec(pair.private, KeyInfo::class.java)
++            val level = when (info.securityLevel) {
++                KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox"
++                KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE"
++                else -> throw AttestationUnavailable()
++            }
++            val chain = store.getCertificateChain(id.toHexString()).orEmpty()
++            val leaf = chain.firstOrNull() as? X509Certificate
++            if (chain.size < 2 || leaf == null ||
++                leaf.getExtensionValue("1.3.6.1.4.1.11129.2.1.17") == null ||
++                !leaf.publicKey.encoded.contentEquals(pair.public.encoded)
++            ) {
++                throw CertificateException("Missing or mismatched Android key attestation")
++            }
++            // The relying party independently verifies the chain, challenge and key authorizations.
++            if (BuildConfig.DEBUG) {
++                android.util.Log.i("FidontAttestation", "Generated $level key with ${chain.size} certificates")
++            }
++            return AttestedKey(point(pair.public), chain.map { it.encoded })
++        } catch (failure: Exception) {
++            runCatching { delete(id) }
++            throw failure
++        }
++    }
++
+     override fun publicKey(id: ByteArray): ByteArray? = store.getCertificate(id.toHexString())?.publicKey?.let(::point)
+ 
+     override suspend fun verify(): Boolean {
+diff --git a/android/src/main/kotlin/us/z1x/fidont/transport/provider/Attestation.kt b/android/src/main/kotlin/us/z1x/fidont/transport/provider/Attestation.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdbc97247139dc468637d892e6526328dd376c0e
+--- /dev/null
++++ b/android/src/main/kotlin/us/z1x/fidont/transport/provider/Attestation.kt
+@@ -0,0 +1,36 @@
++package us.z1x.fidont.transport.provider
++
++import us.z1x.fidont.cbor.Cbor
++import us.z1x.fidont.ctap2.ES256
++
++private const val ANDROID_KEY = "android-key"
++private const val PACKED = "packed"
++
++internal fun offerAndroidKey(
++    preference: String,
++    formats: List<String>,
++    backup: Boolean,
++): Boolean {
++    if (backup || preference != "direct") return false
++    // Prefer self-attestation when a nonempty list has no supported format.
++    return formats.isEmpty() || formats.firstOrNull { it == PACKED || it == ANDROID_KEY } == ANDROID_KEY
++}
++
++internal fun encodeAttestation(
++    authData: ByteArray,
++    signature: ByteArray,
++    chain: List<ByteArray>?,
++): ByteArray {
++    val statement = mutableMapOf<String, Any>("alg" to ES256, "sig" to signature)
++    if (chain != null) {
++        require(chain.size >= 2 && chain.all { it.isNotEmpty() })
++        statement["x5c"] = chain
++    }
++    return Cbor.encode(
++        mapOf(
++            "fmt" to if (chain == null) PACKED else ANDROID_KEY,
++            "attStmt" to statement,
++            "authData" to authData,
++        ),
++    )
++}
+diff --git a/android/src/main/kotlin/us/z1x/fidont/transport/provider/ProviderActivity.kt b/android/src/main/kotlin/us/z1x/fidont/transport/provider/ProviderActivity.kt
+index a58bb5c66ec2ea7b0e3922574f25eabad0774d7d..ed9414a976f1658eaba7f3ad8a0faa9f5cb6d1e0 100644
+--- a/android/src/main/kotlin/us/z1x/fidont/transport/provider/ProviderActivity.kt
++++ b/android/src/main/kotlin/us/z1x/fidont/transport/provider/ProviderActivity.kt
+@@ -1,14 +1,18 @@
+ package us.z1x.fidont.transport.provider
+ 
++import android.app.AlertDialog
+ import android.content.Intent
+ import android.os.Bundle
+ import android.util.Base64
++import android.util.Log
+ import androidx.activity.ComponentActivity
+ import androidx.credentials.CreatePublicKeyCredentialRequest
+ import androidx.credentials.CreatePublicKeyCredentialResponse
+ import androidx.credentials.GetCredentialResponse
+ import androidx.credentials.GetPublicKeyCredentialOption
+ import androidx.credentials.PublicKeyCredential
++import androidx.credentials.exceptions.CreateCredentialUnknownException
++import androidx.credentials.exceptions.GetCredentialUnknownException
+ import androidx.credentials.provider.CallingAppInfo
+ import androidx.credentials.provider.PendingIntentHandler
+ import androidx.credentials.provider.ProviderCreateCredentialRequest
+@@ -16,16 +20,23 @@ import androidx.credentials.provider.ProviderGetCredentialRequest
+ import androidx.lifecycle.lifecycleScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.suspendCancellableCoroutine
+ import kotlinx.coroutines.withContext
+ import org.json.JSONArray
+ import org.json.JSONException
+ import org.json.JSONObject
++import us.z1x.fidont.BuildConfig
++import us.z1x.fidont.R
+ import us.z1x.fidont.app
+-import us.z1x.fidont.cbor.Cbor
+ import us.z1x.fidont.ctap2.CtapException
+ import us.z1x.fidont.ctap2.ES256
+ import us.z1x.fidont.ctap2.UNSUPPORTED_ALGORITHM
++import us.z1x.fidont.keystore.AttestationUnavailable
+ import us.z1x.fidont.sha256
++import java.security.GeneralSecurityException
++import java.security.ProviderException
++import java.security.cert.CertificateException
++import kotlin.coroutines.resume
+ 
+ private const val CREATE = "webauthn.create"
+ private const val GET = "webauthn.get"
+@@ -51,10 +62,22 @@ class ProviderActivity : ComponentActivity() {
+         val result = Intent()
+         try {
+             when {
+-                create != null -> PendingIntentHandler.setCreateCredentialResponse(result, create(create))
++                create != null -> PendingIntentHandler.setCreateCredentialResponse(result, create(create) ?: return null)
+                 get != null -> PendingIntentHandler.setGetCredentialResponse(result, get(get))
+                 else -> return null
+             }
++        } catch (error: GeneralSecurityException) {
++            val message =
++                when (error) {
++                    is AttestationUnavailable -> R.string.attestation_unavailable
++                    is CertificateException -> R.string.attestation_invalid_chain
++                    else -> R.string.key_operation_failed
++                }
++            return keyError(create != null, message)
++        } catch (_: android.security.keystore.StrongBoxUnavailableException) {
++            return keyError(create != null, R.string.attestation_unavailable)
++        } catch (_: ProviderException) {
++            return keyError(create != null, R.string.key_operation_failed)
+         } catch (_: CtapException) {
+             return null
+         } catch (_: JSONException) {
+@@ -68,7 +91,18 @@ class ProviderActivity : ComponentActivity() {
+         return result
+     }
+ 
+-    private suspend fun create(request: ProviderCreateCredentialRequest): CreatePublicKeyCredentialResponse {
++    private fun keyError(creating: Boolean, message: Int): Intent {
++        val result = Intent()
++        val text = getString(message)
++        if (creating) {
++            PendingIntentHandler.setCreateCredentialException(result, CreateCredentialUnknownException(text))
++        } else {
++            PendingIntentHandler.setGetCredentialException(result, GetCredentialUnknownException(text))
++        }
++        return result
++    }
++
++    private suspend fun create(request: ProviderCreateCredentialRequest): CreatePublicKeyCredentialResponse? {
+         val call = request.callingRequest as CreatePublicKeyCredentialRequest
+         val options = JSONObject(call.requestJson)
+         val user = options.getJSONObject("user")
+@@ -79,26 +113,35 @@ class ProviderActivity : ComponentActivity() {
+         }
+         val (clientData, clientDataHash) =
+             clientData(CREATE, options.getString("challenge"), request.callingAppInfo, call.clientDataHash)
++        val rpId = options.getJSONObject("rp").getString("id")
++        val formats = options.optJSONArray("attestationFormats") ?: JSONArray()
++        val preference = options.optString("attestation")
++        val offer = offerAndroidKey(preference, List(formats.length()) { formats.getString(it) }, app.keys.backup)
++        val attest =
++            if (offer) {
++                confirmAttestation(rpId, request.callingAppInfo.packageName) ?: return null
++            } else {
++                false
++            }
++        if (BuildConfig.DEBUG) {
++            Log.i("FidontAttestation", "Registration: direct=${preference == "direct"}, offer=$offer, share=$attest")
++        }
+         val registration =
+             app.authenticator.register(
+                 clientDataHash = clientDataHash,
+-                rpId = options.getJSONObject("rp").getString("id"),
++                rpId = rpId,
++                androidKey = attest,
+                 userId = decode(user.getString("id")),
+                 userName = user.getString("name"),
+                 displayName = user.optString("displayName"),
+                 discoverable = true,
+                 exclude = (0 until exclude.length()).map { decode(exclude.getJSONObject(it).getString("id")) },
+             )
+-        val attestation =
+-            mapOf(
+-                "fmt" to "packed",
+-                "attStmt" to mapOf("alg" to ES256, "sig" to registration.signature),
+-                "authData" to registration.authData,
+-            )
++        val attestation = encodeAttestation(registration.authData, registration.signature, registration.certificateChain)
+         val response =
+             JSONObject()
+                 .put("clientDataJSON", encode(clientData))
+-                .put("attestationObject", encode(Cbor.encode(attestation)))
++                .put("attestationObject", encode(attestation))
+                 .put("authenticatorData", encode(registration.authData))
+                 .put("publicKey", encode(SPKI_HEADER + registration.publicKey))
+                 .put("publicKeyAlgorithm", ES256)
+@@ -108,6 +151,22 @@ class ProviderActivity : ComponentActivity() {
+         return CreatePublicKeyCredentialResponse(credential(registration.credential.id, response, results))
+     }
+ 
++    // Back cancels registration. Declining disclosure still permits self-attestation.
++    private suspend fun confirmAttestation(rpId: String, caller: String): Boolean? =
++        withContext(Dispatchers.Main) {
++            suspendCancellableCoroutine<Boolean?> { pending ->
++                val dialog =
++                    AlertDialog.Builder(this@ProviderActivity)
++                        .setTitle(R.string.attestation_title)
++                        .setMessage(getString(R.string.attestation_message, rpId, caller))
++                        .setPositiveButton(R.string.attestation_share) { _, _ -> pending.resume(true) }
++                        .setNegativeButton(R.string.attestation_skip) { _, _ -> pending.resume(false) }
++                        .setOnCancelListener { pending.resume(null) }
++                        .show()
++                pending.invokeOnCancellation { runOnUiThread { dialog.dismiss() } }
++            }
++        }
++
+     private suspend fun get(request: ProviderGetCredentialRequest): GetCredentialResponse {
+         val option = request.credentialOptions.filterIsInstance<GetPublicKeyCredentialOption>().first()
+         val options = JSONObject(option.requestJson)
+diff --git a/android/src/main/res/values/strings.xml b/android/src/main/res/values/strings.xml
+index 6460a74aae6895605bd993a2b8e373720473666c..8982bf2c7170861bc39a52243f58b388bb62edd6 100644
+--- a/android/src/main/res/values/strings.xml
++++ b/android/src/main/res/values/strings.xml
+@@ -244,4 +244,12 @@
+     <string name="licenses_firmware">Dongle firmware</string>
+     <string name="licenses_relay">Relay</string>
+     <string name="licenses_helper">Helper</string>
++
++    <string name="attestation_title">Share Android key attestation?</string>
++    <string name="attestation_message">%1$s (via %2$s) requests proof of hardware key generation. Sharing can reveal the app, security patch level and verified boot state. If you skip sharing, registration will continue but the site may reject the passkey.</string>
++    <string name="attestation_share">Share</string>
++    <string name="attestation_skip">Skip sharing</string>
++    <string name="attestation_unavailable">Hardware attestation is unavailable. Retry without sharing or use a different authenticator.</string>
++    <string name="attestation_invalid_chain">Android returned an incomplete or mismatched attestation certificate chain.</string>
++    <string name="key_operation_failed">Android Keystore could not complete the operation. Please try again.</string>
+ </resources>
+diff --git a/android/src/test/kotlin/us/z1x/fidont/transport/provider/AttestationTest.kt b/android/src/test/kotlin/us/z1x/fidont/transport/provider/AttestationTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca237a61b6fbdce2caf2c9988713fc610a369f74
+--- /dev/null
++++ b/android/src/test/kotlin/us/z1x/fidont/transport/provider/AttestationTest.kt
+@@ -0,0 +1,148 @@
++package us.z1x.fidont.transport.provider
++
++import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import us.z1x.fidont.cbor.Cbor
++import us.z1x.fidont.ctap2.AttestedKey
++import us.z1x.fidont.ctap2.Authenticator
++import us.z1x.fidont.ctap2.CtapException
++import us.z1x.fidont.ctap2.ES256
++import us.z1x.fidont.ctap2.KeyStore
++import us.z1x.fidont.store.Credential
++import us.z1x.fidont.store.Database
++import java.security.KeyPairGenerator
++import java.security.MessageDigest
++import java.security.Signature
++import java.security.spec.ECGenParameterSpec
++
++class AttestationTest {
++    @Test
++    fun sharingRequiresDirectRequestAndNoBackup() {
++        assertTrue(offerAndroidKey("direct", emptyList(), false))
++        assertTrue(offerAndroidKey("direct", listOf("android-key"), false))
++        assertFalse(offerAndroidKey("direct", listOf("packed"), false))
++        assertFalse(offerAndroidKey("direct", emptyList(), true))
++        for (mode in listOf("", "none", "indirect", "enterprise", "unknown")) {
++            assertFalse(offerAndroidKey(mode, emptyList(), false))
++        }
++    }
++
++    @Test
++    fun honorsFirstSupportedFormat() {
++        assertFalse(offerAndroidKey("direct", listOf("packed", "android-key"), false))
++        assertTrue(offerAndroidKey("direct", listOf("other", "android-key", "packed"), false))
++        assertFalse(offerAndroidKey("direct", listOf("other"), false))
++    }
++
++    @Test
++    fun packedDoesNotDiscloseCertificates() {
++        val obj = Cbor.decode(encodeAttestation(byteArrayOf(1), byteArrayOf(2), null)) as Map<*, *>
++        assertEquals("packed", obj["fmt"])
++        assertFalse((obj["attStmt"] as Map<*, *>).containsKey("x5c"))
++    }
++
++    @Test(expected = IllegalArgumentException::class)
++    fun rejectsIncompleteChain() {
++        encodeAttestation(byteArrayOf(1), byteArrayOf(2), listOf(byteArrayOf(3)))
++    }
++
++    // Opaque certificate placeholders test transport only. Real hardware trust requires a device and RP.
++    private class TestKeys : KeyStore {
++        val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
++        val chain = listOf(byteArrayOf(1, 2), byteArrayOf(3, 4))
++        var challenge: ByteArray? = null
++        var unavailable = false
++        var cancel = false
++        var failSigning = false
++        var deleted = false
++
++        override fun generate(id: ByteArray): ByteArray = error("Unexpected self-attestation fallback")
++        override fun generateAttested(id: ByteArray, clientDataHash: ByteArray): AttestedKey? {
++            challenge = clientDataHash
++            return if (unavailable) null else AttestedKey(publicKey(id), chain)
++        }
++
++        override fun publicKey(id: ByteArray) = pair.public.encoded.takeLast(65).toByteArray()
++        override fun delete(id: ByteArray) { deleted = true }
++        override suspend fun verify() = true
++        override fun hmac(id: ByteArray, salt: ByteArray): ByteArray? = null
++        override suspend fun sign(credential: Credential, data: ByteArray, registering: Boolean): ByteArray? =
++            when {
++                cancel -> null
++                failSigning -> throw java.security.SignatureException()
++                else ->
++                    Signature.getInstance("SHA256withECDSA").run {
++                        initSign(pair.private)
++                        update(data)
++                        sign()
++                    }
++            }
++    }
++
++    private val keys = TestKeys()
++    private val hash = MessageDigest.getInstance("SHA-256").digest("clientDataJSON".toByteArray())
++
++    private fun register(data: ByteArray = hash) = runBlocking {
++        val driver = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
++        try {
++            Database.Schema.create(driver)
++            val auth = Authenticator(keys, Database(driver).credentialQueries) { it.first() }
++            auth.register(data, "example.com", byteArrayOf(1), "test", "test", true, emptyList(), androidKey = true)
++        } finally {
++            driver.close()
++        }
++    }
++
++    @Test
++    fun registrationBindsTheSameHashAndPreservesChainOrder() {
++        val reg = register()
++        assertArrayEquals(hash, keys.challenge)
++        val obj = Cbor.decode(encodeAttestation(reg.authData, reg.signature, reg.certificateChain)) as Map<*, *>
++        assertEquals("android-key", obj["fmt"])
++        val stmt = obj["attStmt"] as Map<*, *>
++        assertEquals(ES256, stmt["alg"])
++        val chain = stmt["x5c"] as List<*>
++        assertEquals(2, chain.size)
++        keys.chain.forEachIndexed { i, cert -> assertArrayEquals(cert, chain[i] as ByteArray) }
++        val verifier = Signature.getInstance("SHA256withECDSA")
++        verifier.initVerify(keys.pair.public)
++        verifier.update(obj["authData"] as ByteArray)
++        verifier.update(hash)
++        assertTrue(verifier.verify(stmt["sig"] as ByteArray))
++        verifier.update(reg.authData + ByteArray(32))
++        assertFalse(verifier.verify(reg.signature))
++    }
++
++    @Test
++    fun rejectsMalformedHashBeforeGeneration() {
++        assertThrows(IllegalArgumentException::class.java) { register(ByteArray(31)) }
++        assertNull(keys.challenge)
++    }
++
++    @Test
++    fun unavailableDoesNotDowngrade() {
++        keys.unavailable = true
++        assertThrows(CtapException::class.java) { register() }
++    }
++
++    @Test
++    fun signingFailureRemovesNewKey() {
++        keys.failSigning = true
++        assertThrows(java.security.SignatureException::class.java) { register() }
++        assertTrue(keys.deleted)
++    }
++
++    @Test
++    fun cancellationRemovesNewKey() {
++        keys.cancel = true
++        assertThrows(CtapException::class.java) { register() }
++        assertTrue(keys.deleted)
++    }
++}
+diff --git a/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/Authenticator.kt b/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/Authenticator.kt
+index cdc0223c932534d3d02ea261da7c4f4f0c08f9e6..10c3eab67aa308acc3109c6e9c69cde6e700295e 100644
+--- a/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/Authenticator.kt
++++ b/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/Authenticator.kt
+@@ -80,6 +80,7 @@ class Registration(
+     val publicKey: ByteArray,
+     val authData: ByteArray,
+     val signature: ByteArray,
++    val certificateChain: List<ByteArray>? = null,
+ )
+ 
+ class Assertion(
+@@ -188,10 +189,18 @@ class Authenticator(
+         discoverable: Boolean,
+         exclude: List<ByteArray>,
+         secret: Boolean = false,
++        androidKey: Boolean = false,
+     ): Registration {
+         if (known(rpId, exclude).isNotEmpty()) throw CtapException(CREDENTIAL_EXCLUDED)
+         val credential = Credential(random(CREDENTIAL_ID_SIZE), rpId, userId, userName, displayName, discoverable)
+-        val publicKey = keys.generate(credential.id) ?: throw CtapException(OPERATION_DENIED)
++        val attested =
++            if (androidKey) {
++                require(clientDataHash.size == 32)
++                keys.generateAttested(credential.id, clientDataHash) ?: throw CtapException(OPERATION_DENIED)
++            } else {
++                null
++            }
++        val publicKey = attested?.publicKey ?: keys.generate(credential.id) ?: throw CtapException(OPERATION_DENIED)
+         val authData =
+             sha256(rpId.encodeToByteArray()) +
+                 byteArrayOf((USER_PRESENT or USER_VERIFIED or ATTESTED or if (secret) EXTENSIONS else 0).toByte()) +
+@@ -201,11 +210,13 @@ class Authenticator(
+                 credential.id +
+                 Cbor.encode(cose(publicKey, ES256)) +
+                 if (secret) Cbor.encode(mapOf(HMAC_SECRET to true)) else ByteArray(0)
+-        val signature = keys.sign(credential, authData + clientDataHash, registering = true)
+-        if (signature == null) {
+-            keys.delete(credential.id)
+-            throw CtapException(OPERATION_DENIED)
+-        }
++        val signature =
++            try {
++                keys.sign(credential, authData + clientDataHash, registering = true) ?: throw CtapException(OPERATION_DENIED)
++            } catch (failure: Throwable) {
++                keys.delete(credential.id)
++                throw failure
++            }
+         if (discoverable) {
+             credentials
+                 .discoverable(rpId)
+@@ -214,7 +225,7 @@ class Authenticator(
+                 .forEach(::remove)
+         }
+         credentials.insert(credential)
+-        return Registration(credential, publicKey, authData, signature)
++        return Registration(credential, publicKey, authData, signature, attested?.certificateChain)
+     }
+ 
+     suspend fun assert(
+diff --git a/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/KeyStore.kt b/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/KeyStore.kt
+index ef4148701582b2928b5bdcc9f19875804b250715..e90722acf2bb1d99b4c2f1885a1024bb722508c3 100644
+--- a/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/KeyStore.kt
++++ b/core/src/commonMain/kotlin/us/z1x/fidont/ctap2/KeyStore.kt
+@@ -2,7 +2,15 @@ package us.z1x.fidont.ctap2
+ 
+ import us.z1x.fidont.store.Credential
+ 
++class AttestedKey(
++    val publicKey: ByteArray,
++    val certificateChain: List<ByteArray>,
++)
++
+ interface KeyStore {
++    // Only implementations that can attest a freshly generated signing key opt in.
++    fun generateAttested(id: ByteArray, clientDataHash: ByteArray): AttestedKey? = null
++
+     fun generate(id: ByteArray): ByteArray?
+ 
+     suspend fun sign(
