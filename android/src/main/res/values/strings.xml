@@ -244,4 +244,10 @@
     <string name="licenses_firmware">Dongle firmware</string>
     <string name="licenses_relay">Relay</string>
     <string name="licenses_helper">Helper</string>
+
+    <string name="attestation_title">Share Android key attestation?</string>
+    <string name="attestation_message">Registration for %1$s via %2$s requests proof of hardware key generation. The certificate chain can reveal your app, security patch level and verified boot state. Continuing without it may prevent registration.</string>
+    <string name="attestation_share">Share</string>
+    <string name="attestation_skip">Continue without sharing</string>
+    <string name="key_operation_failed">Android Keystore could not complete the request. Check the FidontAttestation log.</string>
 </resources>

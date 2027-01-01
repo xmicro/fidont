@@ -1,8 +1,11 @@
 package us.z1x.fidont.transport.provider
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.util.Base64
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.credentials.CreatePublicKeyCredentialRequest
 import androidx.credentials.CreatePublicKeyCredentialResponse
@@ -16,16 +19,19 @@ import androidx.credentials.provider.ProviderGetCredentialRequest
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import us.z1x.fidont.R
 import us.z1x.fidont.app
-import us.z1x.fidont.cbor.Cbor
 import us.z1x.fidont.ctap2.CtapException
 import us.z1x.fidont.ctap2.ES256
 import us.z1x.fidont.ctap2.UNSUPPORTED_ALGORITHM
 import us.z1x.fidont.sha256
+import java.security.GeneralSecurityException
+import kotlin.coroutines.resume
 
 private const val CREATE = "webauthn.create"
 private const val GET = "webauthn.get"
@@ -55,7 +61,14 @@ class ProviderActivity : ComponentActivity() {
                 get != null -> PendingIntentHandler.setGetCredentialResponse(result, get(get))
                 else -> return null
             }
-        } catch (_: CtapException) {
+        } catch (error: GeneralSecurityException) {
+            Log.w("FidontAttestation", "Keystore error: ${(error.cause ?: error).javaClass.simpleName}")
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@ProviderActivity, R.string.key_operation_failed, Toast.LENGTH_LONG).show()
+            }
+            return null
+        } catch (error: CtapException) {
+            Log.i("FidontAttestation", "CTAP status ${error.status}")
             return null
         } catch (_: JSONException) {
             return null
@@ -79,26 +92,31 @@ class ProviderActivity : ComponentActivity() {
         }
         val (clientData, clientDataHash) =
             clientData(CREATE, options.getString("challenge"), request.callingAppInfo, call.clientDataHash)
+        val rpId = options.getJSONObject("rp").getString("id")
+        val formats = options.optJSONArray("attestationFormats") ?: JSONArray()
+        val offer = offerAndroidKey(
+            options.optString("attestation"),
+            List(formats.length()) { formats.getString(it) },
+            app.keys.backup,
+        )
+        val attest = offer && confirmAttestation(rpId, request.callingAppInfo.packageName)
+        Log.i("FidontAttestation", "Registration: direct=${options.optString("attestation") == "direct"}, offer=$offer, share=$attest")
         val registration =
             app.authenticator.register(
                 clientDataHash = clientDataHash,
-                rpId = options.getJSONObject("rp").getString("id"),
+                rpId = rpId,
+                androidKey = attest,
                 userId = decode(user.getString("id")),
                 userName = user.getString("name"),
                 displayName = user.optString("displayName"),
                 discoverable = true,
                 exclude = (0 until exclude.length()).map { decode(exclude.getJSONObject(it).getString("id")) },
             )
-        val attestation =
-            mapOf(
-                "fmt" to "packed",
-                "attStmt" to mapOf("alg" to ES256, "sig" to registration.signature),
-                "authData" to registration.authData,
-            )
+        val attestation = encodeAttestation(registration.authData, registration.signature, registration.certificateChain)
         val response =
             JSONObject()
                 .put("clientDataJSON", encode(clientData))
-                .put("attestationObject", encode(Cbor.encode(attestation)))
+                .put("attestationObject", encode(attestation))
                 .put("authenticatorData", encode(registration.authData))
                 .put("publicKey", encode(SPKI_HEADER + registration.publicKey))
                 .put("publicKeyAlgorithm", ES256)
@@ -107,6 +125,20 @@ class ProviderActivity : ComponentActivity() {
         prf(options, registration.credential.id)?.let { results.put("prf", it.put("enabled", true)) }
         return CreatePublicKeyCredentialResponse(credential(registration.credential.id, response, results))
     }
+
+    private suspend fun confirmAttestation(rpId: String, caller: String): Boolean =
+        withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { pending ->
+                val dialog = AlertDialog.Builder(this@ProviderActivity)
+                    .setTitle(R.string.attestation_title)
+                    .setMessage(getString(R.string.attestation_message, rpId, caller))
+                    .setPositiveButton(R.string.attestation_share) { _, _ -> pending.resume(true) }
+                    .setNegativeButton(R.string.attestation_skip) { _, _ -> pending.resume(false) }
+                    .setOnCancelListener { pending.resumeWith(Result.failure(IllegalStateException("Cancelled"))) }
+                    .show()
+                pending.invokeOnCancellation { runOnUiThread { dialog.dismiss() } }
+            }
+        }
 
     private suspend fun get(request: ProviderGetCredentialRequest): GetCredentialResponse {
         val option = request.credentialOptions.filterIsInstance<GetPublicKeyCredentialOption>().first()
