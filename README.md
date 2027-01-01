@@ -28,6 +28,19 @@ There is no sync, so if you lose the phone or remove the screen lock they are GO
 Needs Android 12 or newer. The on-device passkey provider needs Android 14 or newer.
 Grab the APK from [releases](https://github.com/Z1xus/fidont/releases) and install it.
 
+## Android key attestation
+
+On Android 14 or newer, a site or app can request proof that your new passkey was generated in secure hardware. With **Allow backup** off, fidont offers **Share** for direct attestation through Credential Manager when the first supported format is `android-key` or the format list is empty. This uses StrongBox or the trusted execution environment. It does not change existing passkeys or external USB, NFC and hybrid registrations.
+
+Sharing sends a certificate chain that can disclose the app and signing certificate, patch level and verified boot state. **Skip sharing** continues with packed self-attestation. Back cancels registration. If you choose Share and hardware attestation fails, retry without sharing or use another authenticator. Some browsers remove attestation before returning the response to the site.
+
+### Testing on a device
+
+1. Use a disposable account on a WebAuthn test site. Request `attestation: "direct"` with ES256, choose fidont, tap Share and authenticate.
+2. Inspect the decoded registration response. Expect `fmt: "android-key"`, `alg: -7`, a signature and a leaf-first `x5c` chain. Use a separate verifier to check the [WebAuthn registration](https://www.w3.org/TR/webauthn-3/#sctn-android-key-attestation) and [Android trust roots and revocation status](https://developer.android.com/privacy-and-security/security-key-attestation). A registration success message alone cannot establish trust.
+3. Repeat with a fresh account and Skip sharing. Expect no certificate chain. With `attestation: "none"` or Allow backup enabled, there should be no sharing prompt.
+4. To run the offline tests, use `./gradlew :android:testDebugUnitTest :core:conformance` with uv installed. These tests cover the request policy, signature and response encoding. They use placeholders for certificates.
+
 ## Dongle
 
 The dongle is an ESP32-S3 board that shows up as a USB security key and passes every request to the phone over Bluetooth.  
